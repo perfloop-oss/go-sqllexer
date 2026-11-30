@@ -1355,3 +1355,279 @@ func TestFormalVerifyRealSQLCorpus(t *testing.T) {
 	report("BackingArrayNonPinning", pinFails)
 	report("TruncationSafety", truncFails)
 }
+
+func TestFormalVerifyCommentAndKeywordBoundaries(t *testing.T) {
+	t.Run("CommentsAlwaysStrippedAndCollected", func(t *testing.T) {
+		const secretComment = "CMT_TAG_99"
+		type cmtForm struct {
+			name     string
+			text     string
+			dialects []DBMSType
+		}
+		comments := []cmtForm{
+			{name: "multiline", text: "/*" + secretComment + "*/"},
+			{name: "singleline_dash", text: "--" + secretComment + "\n"},
+			{name: "mysql_hash", text: "#" + secretComment + "\n", dialects: []DBMSType{DBMSMySQL}},
+		}
+		lefts := []struct {
+			name string
+			sql  string
+		}{
+			{"start", ""},
+			{"space", "SELECT 1 "},
+			{"keyword", "SELECT"},
+			{"ident", "SELECT col"},
+			{"number", "SELECT 1"},
+			{"eq", "SELECT a="},
+			{"plus", "SELECT a+"},
+			{"gt", "SELECT a>"},
+			{"lparen", "SELECT ("},
+			{"rparen", "SELECT (a)"},
+			{"comma", "SELECT a,"},
+			{"string", "SELECT 'a'"},
+		}
+		norm := NewNormalizer(WithCollectComments(true))
+		var failures []string
+		for _, dbms := range allDBMS {
+			for _, c := range comments {
+				if len(c.dialects) > 0 {
+					ok := false
+					for _, d := range c.dialects {
+						if d == dbms {
+							ok = true
+						}
+					}
+					if !ok {
+						continue
+					}
+				}
+				for _, l := range lefts {
+					query := l.sql + c.text + "1"
+					if l.name == "start" {
+						query = c.text + "SELECT 1"
+					} else if l.name == "keyword" {
+						query = l.sql + c.text + "* FROM t"
+					} else if l.name == "ident" || l.name == "number" || l.name == "rparen" || l.name == "string" {
+						query = l.sql + c.text + " FROM t"
+					}
+					got, meta, err := norm.Normalize(query, WithDBMS(dbms))
+					if err != nil {
+						failures = append(failures, fmt.Sprintf("err [dbms=%s cmt=%s left=%s] %q: %v", dbmsLabel(dbms), c.name, l.name, query, err))
+						continue
+					}
+					if strings.Contains(got, secretComment) {
+						failures = append(failures, fmt.Sprintf("comment leaked into normalized SQL [dbms=%s cmt=%s left=%s]: %q -> %q (comments=%v)",
+							dbmsLabel(dbms), c.name, l.name, query, got, meta.Comments))
+						continue
+					}
+					if len(meta.Comments) == 0 {
+						failures = append(failures, fmt.Sprintf("comment not collected in metadata [dbms=%s cmt=%s left=%s]: %q -> %q",
+							dbmsLabel(dbms), c.name, l.name, query, got))
+					}
+				}
+			}
+		}
+		if len(failures) > 0 {
+			t.Errorf("%d comment-boundary failures (showing up to 8):\n  %s",
+				len(failures), strings.Join(failures[:min(8, len(failures))], "\n  "))
+		}
+	})
+
+	t.Run("KeywordRecognitionAcrossBoundaries", func(t *testing.T) {
+		kws := []struct {
+			word     string
+			wantType TokenType
+		}{
+			{"SELECT", COMMAND},
+			{"FROM", KEYWORD},
+			{"WHERE", KEYWORD},
+			{"IS", KEYWORD},
+			{"TRUE", BOOLEAN},
+			{"FALSE", BOOLEAN},
+			{"NULL", NULL},
+		}
+		boundaries := []struct {
+			name     string
+			suffix   string
+			dialects []DBMSType
+		}{
+			{"eof", "", nil},
+			{"space", " x", nil},
+			{"lparen", "(x)", nil},
+			{"rparen", ")", nil},
+			{"comma", ",x", nil},
+			{"semicolon", ";", nil},
+			{"eq", "=1", nil},
+			{"plus", "+1", nil},
+			{"lt", "<1", nil},
+			{"gt", ">1", nil},
+			{"single_quote", "'a'", nil},
+			{"double_quote", `"t"`, nil},
+			{"backtick", "`t`", []DBMSType{DBMSMySQL}},
+			{"multiline_comment", "/*c*/", nil},
+			{"singleline_comment", "--c\n", nil},
+		}
+		var failures []string
+		for _, dbms := range allDBMS {
+			for _, kw := range kws {
+				for _, b := range boundaries {
+					if len(b.dialects) > 0 {
+						ok := false
+						for _, d := range b.dialects {
+							if d == dbms {
+								ok = true
+							}
+						}
+						if !ok {
+							continue
+						}
+					}
+					input := kw.word + b.suffix
+					tok := New(input, WithDBMS(dbms)).Scan()
+					if tok.Type != kw.wantType || tok.Value != kw.word {
+						failures = append(failures, fmt.Sprintf("dbms=%s input=%q: got {%v %q}, want {%v %q}",
+							dbmsLabel(dbms), input, tok.Type, tok.Value, kw.wantType, kw.word))
+					}
+				}
+			}
+		}
+		if len(failures) > 0 {
+			t.Errorf("%d keyword-boundary failures (showing up to 10):\n  %s",
+				len(failures), strings.Join(failures[:min(10, len(failures))], "\n  "))
+		}
+	})
+}
+
+func TestFormalVerifyLiteralNonLeakage(t *testing.T) {
+	const strSecret = "SECRET99"
+	const numSecret = "987654"
+
+	type literalCase struct {
+		name        string
+		sql         string
+		secret      string
+		dialects    []DBMSType
+		replaceBool bool
+		replaceNull bool
+	}
+
+	literals := []literalCase{
+		{name: "single_quoted", sql: `'SECRET99'`, secret: strSecret},
+		{name: "single_quoted_doubled", sql: `'a''SECRET99'`, secret: strSecret},
+		{name: "single_quoted_truncated", sql: `'SECRET99`, secret: strSecret},
+		{name: "single_quoted_trailing_backslash_then_secret", sql: `'\' AND b = 'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres, DBMSSQLServer, DBMSOracle, DBMSDB2}},
+		{name: "mysql_double_quoted", sql: `"SECRET99"`, secret: strSecret, dialects: []DBMSType{DBMSMySQL}},
+		{name: "pg_escape_string", sql: `E'a\'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
+		{name: "pg_dollar_empty_tag", sql: `$$SECRET99$$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
+		{name: "pg_dollar_named_tag", sql: `$tag$SECRET99$tag$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
+		{name: "pg_dollar_unicode_tag", sql: `$é$SECRET99$é$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
+		{name: "pg_dollar_truncated", sql: `$tag$SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
+		{name: "oracle_alt_quote_bracket", sql: `q'[it's SECRET99]'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
+		{name: "oracle_alt_quote_brace", sql: `nq'{a'b SECRET99}'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
+		{name: "oracle_alt_quote_truncated", sql: `q'[it's SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
+		{name: "decimal", sql: `987654`, secret: numSecret},
+		{name: "negative_decimal", sql: `-987654`, secret: numSecret},
+		{name: "leading_dot_decimal", sql: `.987654`, secret: numSecret},
+		{name: "hex", sql: `0x987654`, secret: numSecret},
+		{name: "signed_hex", sql: `-0x987654`, secret: numSecret},
+		{name: "binary", sql: `0b10110101`, secret: "10110101"},
+		{name: "octal", sql: `0o765432`, secret: "765432"},
+		{name: "underscored_decimal", sql: `987_654`, secret: "654", dialects: []DBMSType{DBMSPostgres}},
+		{name: "boolean_true", sql: `TRUE`, secret: "TRUE", replaceBool: true},
+		{name: "boolean_false", sql: `FALSE`, secret: "FALSE", replaceBool: true},
+		{name: "null_literal", sql: `NULL`, secret: "NULL", replaceNull: true},
+	}
+
+	type leftCtx struct {
+		name     string
+		prefix   string
+		dialects []DBMSType
+	}
+	leftContexts := []leftCtx{
+		{name: "after_space", prefix: "SELECT "},
+		{name: "after_eq_nospace", prefix: "SELECT * FROM t WHERE col="},
+		{name: "after_gt_nospace", prefix: "SELECT * FROM t WHERE col>"},
+		{name: "after_eq_multiline_comment", prefix: "SELECT * FROM t WHERE col=/*c*/"},
+		{name: "after_eq_multiline_comment_apostrophe", prefix: "SELECT * FROM t WHERE col=/*don't*/"},
+		{name: "after_eq_line_comment_apostrophe", prefix: "SELECT * FROM t WHERE col=--don't\n"},
+		{name: "after_nested_multiline_comment", prefix: "SELECT /* outer /* inner */ ' */ ", dialects: []DBMSType{DBMSPostgres, DBMSSQLServer, DBMSDB2}},
+		{name: "after_lparen", prefix: "SELECT ("},
+	}
+
+	type rightCtx struct {
+		name   string
+		suffix string
+	}
+	rightContexts := []rightCtx{
+		{name: "eof", suffix: ""},
+		{name: "space_from", suffix: " FROM t"},
+		{name: "semicolon", suffix: ";"},
+		{name: "eq_rhs", suffix: "=x"},
+		{name: "line_comment", suffix: "--c\n"},
+		{name: "multiline_comment", suffix: "/*c*/"},
+	}
+
+	dialectAllowed := func(list []DBMSType, d DBMSType) bool {
+		if len(list) == 0 {
+			return true
+		}
+		for _, x := range list {
+			if x == d {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, lit := range literals {
+		t.Run(lit.name, func(t *testing.T) {
+			obf := NewObfuscator(
+				WithReplaceBoolean(lit.replaceBool),
+				WithReplaceNull(lit.replaceNull),
+			)
+			norm := NewNormalizer()
+			var failures []string
+			for _, dbms := range allDBMS {
+				if !dialectAllowed(lit.dialects, dbms) {
+					continue
+				}
+				for _, lc := range leftContexts {
+					if !dialectAllowed(lc.dialects, dbms) {
+						continue
+					}
+					for _, rc := range rightContexts {
+						if strings.Contains(lit.name, "truncated") && rc.name != "eof" {
+							continue
+						}
+						if lit.name == "single_quoted_trailing_backslash_then_secret" && rc.name != "eof" && rc.name != "semicolon" {
+							continue
+						}
+						query := lc.prefix + lit.sql + rc.suffix
+
+						gotObf := obf.Obfuscate(query, WithDBMS(dbms))
+						if strings.Contains(gotObf, lit.secret) {
+							failures = append(failures, fmt.Sprintf("Obfuscate leaked %q [dbms=%s left=%s right=%s]: input=%q -> got=%q",
+								lit.secret, dbmsLabel(dbms), lc.name, rc.name, query, gotObf))
+							break
+						}
+						gotNorm, _, err := ObfuscateAndNormalize(query, obf, norm, WithDBMS(dbms))
+						if err != nil {
+							failures = append(failures, fmt.Sprintf("ObfuscateAndNormalize error [dbms=%s left=%s right=%s]: input=%q -> err=%v",
+								dbmsLabel(dbms), lc.name, rc.name, query, err))
+							break
+						}
+						if strings.Contains(gotNorm, lit.secret) {
+							failures = append(failures, fmt.Sprintf("ObfuscateAndNormalize leaked %q [dbms=%s left=%s right=%s]: input=%q -> got=%q",
+								lit.secret, dbmsLabel(dbms), lc.name, rc.name, query, gotNorm))
+							break
+						}
+					}
+				}
+			}
+			if len(failures) > 0 {
+				t.Errorf("%d context/dialect leaks found (showing up to 5):\n  %s",
+					len(failures), strings.Join(failures[:min(5, len(failures))], "\n  "))
+			}
+		})
+	}
+}

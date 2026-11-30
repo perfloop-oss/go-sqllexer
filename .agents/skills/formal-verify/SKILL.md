@@ -62,6 +62,8 @@ Run a single check:
 	go test -tags=formalverify -v -run '^TestFormalVerifyConcurrencyAndConsumerContracts$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyISPredicate$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyRealSQLCorpus$' .
+	go test -tags=formalverify -v -run '^TestFormalVerifyCommentAndKeywordBoundaries$' .
+	go test -tags=formalverify -v -run '^TestFormalVerifyLiteralNonLeakage$' .
 ```
 
 Normal `go test ./...` does not compile `formal_verify_test.go`.
@@ -77,6 +79,8 @@ Normal `go test ./...` does not compile `formal_verify_test.go`.
 7. `TestFormalVerifyConcurrencyAndConsumerContracts` runs 8 goroutines against shared `Obfuscator` and `Normalizer` instances under `-race`, and checks that OpenTelemetry `redactionprocessor` followed by Datadog Agent DBM matches direct Datadog Agent DBM.
 8. `TestFormalVerifyISPredicate` verifies all 37,448 1-to-5-token PostgreSQL sequences against an independent oracle and checks that non-PostgreSQL dialects ignore `WithKeepISPredicate(true)`.
 9. `TestFormalVerifyRealSQLCorpus` runs 7 invariants across all 373 `testdata/` queries (`LexerSoundness`, `ObfuscateIdempotence`, `MetadataCollectionPurity`, `MetadataAccounting`, `WorkingSQLSyntax`, `BackingArrayNonPinning`, and `TruncationSafety`).
+10. `TestFormalVerifyCommentAndKeywordBoundaries` checks that comments adjacent to any token are stripped and collected, and that keywords before operators, quotes, comments, punctuation, spaces, or EOF keep their keyword token type.
+11. `TestFormalVerifyLiteralNonLeakage` checks 24 literal classes across 7 DBMS modes, 8 left contexts (including operators before comments with apostrophes and nested comments), and 6 right contexts so no secret payload survives obfuscation.
 
 ## Triage failures
 
