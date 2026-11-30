@@ -57,7 +57,8 @@ Run a single check:
 	go test -tags=formalverify -v -run '^TestFormalVerifyLexerSoundness$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyNormalizerBFSModelCheck$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyEveryOffsetTruncation$' .
-	go test -tags=formalverify -v -run '^TestFormalVerifyIdempotence$' .
+	go test -tags=formalverify -v -run '^TestFormalVerifyIdempotenceAndEquivalence$' .
+	go test -tags=formalverify -v -run '^TestFormalVerifyOperatorBoundaries$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyBackingArrayNonPinning$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyConcurrencyAndConsumerContracts$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyISPredicate$' .
@@ -75,14 +76,15 @@ Normal `go test ./...` does not compile `formal_verify_test.go`.
 2. `TestFormalVerifyLexerSoundness` checks lossless byte partitioning on all length 1 to 4 strings over 15 core delimiter symbols across 7 DBMS modes (354,375 runs), all length 1 to 3 strings over 20 symbols including NUL (58,940 runs), Oracle invalid UTF-8 delimiters, Unicode function classification, and `hasQuotes` reset hygiene.
 3. `TestFormalVerifyNormalizerBFSModelCheck` explores all reachable `Normalizer` control states (up to depth 10) for metadata-collection purity, `StatementMetadata.Size` accounting, `headState` buffer routing, placeholder grouping invariants, `castParens` nesting across depths 61 to 70, and `$func$` DBMS option propagation.
 4. `TestFormalVerifyEveryOffsetTruncation` slices 19 multi-dialect queries at every byte offset and checks termination, byte partitioning, metadata accounting, and non-leakage of any 4-byte or longer secret prefix.
-5. `TestFormalVerifyIdempotence` checks `f(f(q)) == f(q)` for `Obfuscate`, `Normalize`, and `ObfuscateAndNormalize` across 13 queries, 7 DBMS modes, and 7 option combinations (637 combinations).
-6. `TestFormalVerifyBackingArrayNonPinning` checks that outputs and metadata slices do not share memory with 64KB-padded inputs across 10 token classes, 7 DBMS modes, and all 3 APIs (210 runs).
-7. `TestFormalVerifyConcurrencyAndConsumerContracts` runs 8 goroutines against shared `Obfuscator` and `Normalizer` instances under `-race`, checks that OpenTelemetry `redactionprocessor` followed by Datadog Agent DBM matches direct Datadog Agent DBM, and verifies Datadog eBPF USM `Size > 0` implies non-empty `Tables`.
-8. `TestFormalVerifyISPredicate` verifies all 37,448 1-to-5-token PostgreSQL sequences against an independent oracle and checks that non-PostgreSQL dialects ignore `WithKeepISPredicate(true)`.
-9. `TestFormalVerifyRealSQLCorpus` runs 7 invariants across all 373 `testdata/` queries (`LexerSoundness`, `ObfuscateIdempotence`, `MetadataCollectionPurity`, `MetadataAccounting`, `WorkingSQLSyntax`, `BackingArrayNonPinning`, and `TruncationSafety`).
-10. `TestFormalVerifyCommentAndKeywordBoundaries` checks that comments adjacent to any token are stripped and collected, and that keywords before operators, quotes, comments, punctuation, spaces, or EOF keep their keyword token type.
-11. `TestFormalVerifyLiteralNonLeakage` checks 27 literal classes (including MySQL charset introducers and leading-zero scientific notation) across 7 DBMS modes, 9 left contexts (including unspaced division `col/<number>`, operators before comments with apostrophes, and nested comments), and 6 right contexts so no secret payload survives obfuscation.
-12. `TestFormalVerifyWorkingSQLStructure` checks 405 CFG-generated SQL statements for balanced parentheses and brackets, valid comma syntax, and preservation of `CAST ... AS type` and `AS MATERIALIZED`.
+5. `TestFormalVerifyIdempotenceAndEquivalence` checks `f(f(q)) == f(q)` and single-pass `ObfuscateAndNormalize(q)` equals two-pass `Normalize(Obfuscate(q))` across 16 queries, 7 DBMS modes, and 7 option combinations (784 combinations).
+6. `TestFormalVerifyOperatorBoundaries` checks that removing whitespace between 9 binary operators and `@p1`, `:p1` (Oracle), `$1`, `?`, or `-42` produces the same normalized SQL and bind-parameter replacement as the spaced form across all 7 DBMS modes.
+7. `TestFormalVerifyBackingArrayNonPinning` checks that outputs and metadata slices do not share memory with 64KB-padded inputs across 10 token classes, 7 DBMS modes, and all 3 APIs (210 runs).
+8. `TestFormalVerifyConcurrencyAndConsumerContracts` runs 8 goroutines against shared `Obfuscator` and `Normalizer` instances under `-race`, checks OpenTelemetry `redactionprocessor` to Datadog Agent DBM composition, checks Datadog eBPF USM `Size > 0` implies non-empty `Tables`, and checks PostgreSQL `pg_stat_activity` vs `pg_stat_statements` convergence.
+9. `TestFormalVerifyISPredicate` verifies all 37,448 1-to-5-token PostgreSQL sequences against an independent oracle and checks that non-PostgreSQL dialects ignore `WithKeepISPredicate(true)`.
+10. `TestFormalVerifyRealSQLCorpus` runs 7 invariants across all 373 `testdata/` queries (`LexerSoundness`, `ObfuscateIdempotence`, `MetadataCollectionPurity`, `MetadataAccounting`, `WorkingSQLSyntax`, `BackingArrayNonPinning`, and `TruncationSafety`).
+11. `TestFormalVerifyCommentAndKeywordBoundaries` checks that comments adjacent to any token are stripped and collected, and that keywords before operators, quotes, comments, punctuation, spaces, or EOF keep their keyword token type.
+12. `TestFormalVerifyLiteralNonLeakage` checks 27 literal classes (including MySQL charset introducers and leading-zero scientific notation) across 7 DBMS modes, 9 left contexts (including unspaced division `col/<number>`, operators before comments with apostrophes, and nested comments), and 6 right contexts so no secret payload survives obfuscation.
+13. `TestFormalVerifyWorkingSQLStructure` checks 405 CFG-generated SQL statements for balanced parentheses and brackets, valid comma syntax, preservation of `CAST ... AS type` and `AS MATERIALIZED`, and exclusion of multi-CTE names from `StatementMetadata.Tables`.
 
 ## Triage failures
 

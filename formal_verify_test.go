@@ -536,6 +536,8 @@ func runNormalizerAndExtractState(sql string, obf *Obfuscator, norm *Normalizer)
 	var cc colonContext
 	var ctes map[string]bool
 	var inTableList bool
+	var inCTEList bool
+	var cteParenDepth int
 	var lastValueToken *LastValueToken
 	var ec extractContext
 
@@ -545,7 +547,7 @@ func runNormalizerAndExtractState(sql string, obf *Obfuscator, norm *Normalizer)
 		ec.maybeReplaceExtractField(token)
 		ec.update(token)
 		if norm.shouldCollectMetadata() {
-			norm.collectMetadata(token, lastValueToken, meta, stmtMeta, &ctes, &inTableList)
+			norm.collectMetadata(token, lastValueToken, meta, stmtMeta, &ctes, &inTableList, &inCTEList, &cteParenDepth)
 		}
 		if token.Type == EOF {
 			st := normControlState{
@@ -932,7 +934,7 @@ func TestFormalVerifyEveryOffsetTruncation(t *testing.T) {
 	}
 }
 
-func TestFormalVerifyIdempotence(t *testing.T) {
+func TestFormalVerifyIdempotenceAndEquivalence(t *testing.T) {
 	queries := []string{
 		`SELECT * FROM users WHERE id = 1 AND name = 'alice'`,
 		`SELECT a AS "col1" FROM t`,
@@ -942,6 +944,9 @@ func TestFormalVerifyIdempotence(t *testing.T) {
 		`WITH c AS MATERIALIZED (SELECT 1 AS v) SELECT * FROM c`,
 		`SELECT x IS TRUE, y IS NOT FALSE, z IS NULL, w IS DISTINCT FROM TRUE FROM t`,
 		`SELECT data::jsonb -> 'key' FROM t WHERE id IN (1, 2, 3)`,
+		`SELECT data->'a'->>'b' FROM orders`,
+		`INSERT INTO shipments (status) VALUES ('pending'::shipment_status)`,
+		`SELECT * FROM dynamic_query('SELECT * FROM users WHERE id = 1') AS t(id integer, name text)`,
 		`SELECT $func$SELECT * FROM t WHERE id = 1$func$ FROM users`,
 		`SELECT * FROM "public"."users123" WHERE id = 1`,
 		`SELECT * FROM [dbo].[users123] WHERE id = 1`,
@@ -968,7 +973,7 @@ func TestFormalVerifyIdempotence(t *testing.T) {
 		{name: "keep_quotes_and_digits", replaceDigits: true, keepIdentifierQuotation: true},
 	}
 
-	var idempObfFails, idempNormFails, idempBothFails []string
+	var idempObfFails, idempNormFails, idempBothFails, equivFails []string
 
 	for _, dbms := range allDBMS {
 		for _, c := range combos {
@@ -1017,6 +1022,14 @@ func TestFormalVerifyIdempotence(t *testing.T) {
 				if on1 != on2 {
 					idempBothFails = append(idempBothFails, fmt.Sprintf("[dbms=%s cfg=%s] q=%q: on1=%q != on2=%q", dbmsLabel(dbms), c.name, q, on1, on2))
 				}
+
+				twoPass, _, err := norm.Normalize(o1, WithDBMS(dbms))
+				if err != nil {
+					t.Fatalf("twoPass err: %v", err)
+				}
+				if on1 != twoPass {
+					equivFails = append(equivFails, fmt.Sprintf("[dbms=%s cfg=%s] q=%q: singlePass=%q != twoPass=%q", dbmsLabel(dbms), c.name, q, on1, twoPass))
+				}
 			}
 		}
 	}
@@ -1029,6 +1042,70 @@ func TestFormalVerifyIdempotence(t *testing.T) {
 	}
 	if len(idempBothFails) > 0 {
 		t.Errorf("ObfuscateAndNormalize idempotence failed (%d cases, showing up to 5):\n  %s", len(idempBothFails), strings.Join(idempBothFails[:min(5, len(idempBothFails))], "\n  "))
+	}
+	if len(equivFails) > 0 {
+		t.Errorf("Single-pass vs two-pass equivalence failed (%d cases, showing up to 5):\n  %s", len(equivFails), strings.Join(equivFails[:min(5, len(equivFails))], "\n  "))
+	}
+}
+
+func TestFormalVerifyOperatorBoundaries(t *testing.T) {
+	ops := []string{"=", ">", "<", ">=", "<=", "!=", "<>", "+", "-"}
+	operands := []struct {
+		name     string
+		sql      string
+		dialects []DBMSType
+	}{
+		{"at_bind", "@p1", []DBMSType{"", DBMSPostgres, DBMSMySQL, DBMSSQLServer, DBMSOracle, DBMSDB2}},
+		{"colon_bind", ":p1", []DBMSType{DBMSOracle}},
+		{"pos_param", "$1", nil},
+		{"placeholder", "?", nil},
+		{"neg_num", "-42", nil},
+	}
+
+	obf := NewObfuscator(
+		WithReplaceBindParameter(true),
+		WithReplacePositionalParameter(true),
+	)
+	norm := NewNormalizer()
+
+	var failures []string
+	for _, dbms := range allDBMS {
+		for _, op := range ops {
+			for _, rhs := range operands {
+				if len(rhs.dialects) > 0 {
+					ok := false
+					for _, d := range rhs.dialects {
+						if d == dbms {
+							ok = true
+						}
+					}
+					if !ok {
+						continue
+					}
+				}
+				if op == "-" && rhs.name == "neg_num" {
+					continue
+				}
+				if op == "<" && rhs.name == "at_bind" {
+					continue
+				}
+				spaced := fmt.Sprintf("SELECT * FROM t WHERE a %s %s", op, rhs.sql)
+				compact := fmt.Sprintf("SELECT * FROM t WHERE a%s%s", op, rhs.sql)
+				gotSpaced, _, err1 := ObfuscateAndNormalize(spaced, obf, norm, WithDBMS(dbms))
+				gotCompact, _, err2 := ObfuscateAndNormalize(compact, obf, norm, WithDBMS(dbms))
+				if err1 != nil || err2 != nil {
+					t.Fatalf("unexpected err: %v %v", err1, err2)
+				}
+				if gotSpaced != gotCompact {
+					failures = append(failures, fmt.Sprintf("[dbms=%s op=%s rhs=%s]: spaced=%q -> %q vs compact=%q -> %q",
+						dbmsLabel(dbms), op, rhs.name, spaced, gotSpaced, compact, gotCompact))
+				}
+			}
+		}
+	}
+	if len(failures) > 0 {
+		t.Errorf("%d operator-boundary spacing divergences (showing up to 10):\n  %s",
+			len(failures), strings.Join(failures[:min(10, len(failures))], "\n  "))
 	}
 }
 
@@ -1270,6 +1347,38 @@ func TestFormalVerifyConcurrencyAndConsumerContracts(t *testing.T) {
 				if meta.Size == 0 && len(meta.Tables) > 0 {
 					t.Errorf("USM contract violated on %q: Size=0 but Tables=%q", prefix, meta.Tables)
 				}
+			}
+		}
+	})
+
+	t.Run("PostgresActivityVsStatStatementsConvergence", func(t *testing.T) {
+		obf := NewObfuscator(
+			WithReplacePositionalParameter(true),
+			WithReplaceBoolean(true),
+			WithReplaceNull(true),
+			WithKeepISPredicate(true),
+		)
+		norm := NewNormalizer(WithKeepSQLAlias(false))
+		pairs := [][2]string{
+			{`SELECT * FROM users WHERE id = 42 AND name = 'alice'`, `SELECT * FROM users WHERE id = $1 AND name = $2`},
+			{`SELECT EXTRACT(epoch FROM created_at) FROM events`, `SELECT EXTRACT($1 FROM created_at) FROM events`},
+			{`SELECT * FROM t WHERE flag IS TRUE AND b IS NOT FALSE AND c IS NULL`, `SELECT * FROM t WHERE flag IS TRUE AND b IS NOT FALSE AND c IS NULL`},
+			{`SELECT TRUE IS DISTINCT FROM FALSE`, `SELECT $1 IS DISTINCT FROM $2`},
+			{`SELECT * FROM t WHERE x = TRUE AND y = NULL`, `SELECT * FROM t WHERE x = $1 AND y = $2`},
+			{`SELECT * FROM t WHERE id IN (1, 2, 3, 4)`, `SELECT * FROM t WHERE id IN ($1, $2)`},
+			{`SELECT * FROM t WHERE id = -42`, `SELECT * FROM t WHERE id = $1`},
+			{`SELECT * FROM t WHERE id=-42`, `SELECT * FROM t WHERE id = $1`},
+			{`SELECT * FROM t WHERE active=TRUE`, `SELECT * FROM t WHERE active = $1`},
+			{`SELECT * FROM t WHERE TRUE=active`, `SELECT * FROM t WHERE $1 = active`},
+		}
+		for _, pair := range pairs {
+			raw, _, err1 := ObfuscateAndNormalize(pair[0], obf, norm, WithDBMS(DBMSPostgres))
+			stat, _, err2 := ObfuscateAndNormalize(pair[1], obf, norm, WithDBMS(DBMSPostgres))
+			if err1 != nil || err2 != nil {
+				t.Fatalf("err: %v %v", err1, err2)
+			}
+			if raw != stat {
+				t.Errorf("pg_stat_activity vs pg_stat_statements split:\n  raw =%q -> %q\n  stat=%q -> %q", pair[0], raw, pair[1], stat)
 			}
 		}
 	})
@@ -1975,4 +2084,17 @@ func TestFormalVerifyWorkingSQLStructure(t *testing.T) {
 		t.Errorf("Working-SQL CAST/MATERIALIZED preservation failed on %d queries (showing up to 5):\n  %s",
 			len(castFails), strings.Join(castFails[:min(5, len(castFails))], "\n  "))
 	}
+
+	t.Run("MultiCTEExcludedFromTables", func(t *testing.T) {
+		q := "WITH cte_one AS (SELECT * FROM real_t1), cte_two AS (SELECT * FROM cte_one) SELECT * FROM cte_two JOIN real_t2 ON cte_two.id = real_t2.id"
+		_, meta, err := ObfuscateAndNormalize(q, obf, norm, WithDBMS(DBMSPostgres))
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		for _, tbl := range meta.Tables {
+			if tbl == "cte_one" || tbl == "cte_two" {
+				t.Errorf("CTE name %q leaked into StatementMetadata.Tables=%v for query %q", tbl, meta.Tables, q)
+			}
+		}
+	})
 }

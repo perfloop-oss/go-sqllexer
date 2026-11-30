@@ -687,3 +687,68 @@ func TestObfuscateAndNormalizeDoesNotPinLargeBackingArrays(t *testing.T) {
 		return BackingArrayTestResult{SQL: sql, Metadata: metadata}, err
 	})
 }
+
+func TestObfuscateAndNormalizeSignatureConsistency(t *testing.T) {
+	obf := NewObfuscator(
+		WithReplaceDigits(true),
+		WithReplaceBoolean(true),
+		WithReplaceNull(true),
+		WithReplacePositionalParameter(true),
+		WithReplaceBindParameter(true),
+	)
+	norm := NewNormalizer(
+		WithCollectTables(true),
+		WithKeepSQLAlias(false),
+	)
+
+	t.Run("unspaced operators match spaced forms", func(t *testing.T) {
+		for _, tc := range []struct {
+			dbms    DBMSType
+			spaced  string
+			compact string
+		}{
+			{DBMSPostgres, "SELECT * FROM t WHERE a = -42", "SELECT * FROM t WHERE a=-42"},
+			{DBMSSQLServer, "SELECT * FROM t WHERE a > @p1", "SELECT * FROM t WHERE a>@p1"},
+			{DBMSOracle, "SELECT * FROM t WHERE a = :p1", "SELECT * FROM t WHERE a=:p1"},
+			{DBMSPostgres, "SELECT * FROM t WHERE a != $1", "SELECT * FROM t WHERE a!=$1"},
+			{DBMSPostgres, "SELECT * FROM t WHERE a > ?", "SELECT * FROM t WHERE a>?"},
+		} {
+			s1, _, err1 := ObfuscateAndNormalize(tc.spaced, obf, norm, WithDBMS(tc.dbms))
+			s2, _, err2 := ObfuscateAndNormalize(tc.compact, obf, norm, WithDBMS(tc.dbms))
+			assert.NoError(t, err1)
+			assert.NoError(t, err2)
+			assert.Equal(t, s1, s2)
+		}
+	})
+
+	t.Run("two-pass matches single-pass on JSON operators, casts, and quoted digit aliases", func(t *testing.T) {
+		normKeepAlias := NewNormalizer(WithKeepSQLAlias(true))
+		for _, q := range []string{
+			`SELECT data->'a'->>'b' FROM orders`,
+			`INSERT INTO shipments (status) VALUES ('pending'::shipment_status)`,
+			`SELECT a AS "col1" FROM t`,
+		} {
+			single, _, err1 := ObfuscateAndNormalize(q, obf, normKeepAlias, WithDBMS(DBMSPostgres))
+			two, _, err2 := normKeepAlias.Normalize(obf.Obfuscate(q, WithDBMS(DBMSPostgres)), WithDBMS(DBMSPostgres))
+			assert.NoError(t, err1)
+			assert.NoError(t, err2)
+			assert.Equal(t, single, two)
+		}
+	})
+
+	t.Run("table function column-list alias stays idempotent", func(t *testing.T) {
+		q := `SELECT * FROM dynamic_query('SELECT 1') AS t(id integer, name text)`
+		n1, _, err1 := ObfuscateAndNormalize(q, obf, norm, WithDBMS(DBMSPostgres))
+		n2, _, err2 := ObfuscateAndNormalize(n1, obf, norm, WithDBMS(DBMSPostgres))
+		assert.NoError(t, err1)
+		assert.NoError(t, err2)
+		assert.Equal(t, n1, n2)
+	})
+
+	t.Run("secondary CTE names are excluded from Tables metadata", func(t *testing.T) {
+		q := `WITH cte_one AS (SELECT * FROM real_alpha), cte_two AS (SELECT * FROM cte_one) SELECT * FROM cte_two JOIN real_beta ON cte_two.id = real_beta.id`
+		_, meta, err := ObfuscateAndNormalize(q, obf, norm, WithDBMS(DBMSPostgres))
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"real_alpha", "real_beta"}, meta.Tables)
+	})
+}
