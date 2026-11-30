@@ -64,6 +64,7 @@ Run a single check:
 	go test -tags=formalverify -v -run '^TestFormalVerifyRealSQLCorpus$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyCommentAndKeywordBoundaries$' .
 	go test -tags=formalverify -v -run '^TestFormalVerifyLiteralNonLeakage$' .
+	go test -tags=formalverify -v -run '^TestFormalVerifyWorkingSQLStructure$' .
 ```
 
 Normal `go test ./...` does not compile `formal_verify_test.go`.
@@ -72,7 +73,7 @@ Normal `go test ./...` does not compile `formal_verify_test.go`.
 
 1. `TestFormalVerifyExhaustiveBytesAndUnicode` checks that all 255 non-NUL single bytes, all 65,025 non-NUL 2-byte pairs across 7 DBMS modes (455,175 runs), all length-3 strings over 23 auto-discovered byte equivalence classes (85,169 runs), 24 Unicode categories across 9 SQL contexts, and 12 malformed UTF-8 inputs terminate, partition bytes without loss, and never split valid UTF-8 runes.
 2. `TestFormalVerifyLexerSoundness` checks lossless byte partitioning on all length 1 to 4 strings over 15 core delimiter symbols across 7 DBMS modes (354,375 runs).
-3. `TestFormalVerifyNormalizerBFSModelCheck` explores all 2,133 reachable `Normalizer` control states (23,287 transitions up to depth 10) for `StatementMetadata.Size` byte-sum and slice-uniqueness accounting, and checks `castParens` nesting across depths 61 to 70.
+3. `TestFormalVerifyNormalizerBFSModelCheck` explores all reachable `Normalizer` control states (up to depth 10) for `StatementMetadata.Size` accounting, `headState` buffer routing, placeholder grouping invariants, `castParens` nesting across depths 61 to 70, and `$func$` DBMS option propagation.
 4. `TestFormalVerifyEveryOffsetTruncation` slices 19 multi-dialect queries at every byte offset and checks termination, byte partitioning, metadata accounting, and non-leakage of any 4-byte or longer secret prefix.
 5. `TestFormalVerifyIdempotence` checks `f(f(q)) == f(q)` for `Obfuscate`, `Normalize`, and `ObfuscateAndNormalize` across 13 queries, 7 DBMS modes, and 7 option combinations (637 combinations).
 6. `TestFormalVerifyBackingArrayNonPinning` checks that outputs and metadata slices do not share memory with 64KB-padded inputs across 10 token classes, 7 DBMS modes, and all 3 APIs (210 runs).
@@ -81,6 +82,7 @@ Normal `go test ./...` does not compile `formal_verify_test.go`.
 9. `TestFormalVerifyRealSQLCorpus` runs 7 invariants across all 373 `testdata/` queries (`LexerSoundness`, `ObfuscateIdempotence`, `MetadataCollectionPurity`, `MetadataAccounting`, `WorkingSQLSyntax`, `BackingArrayNonPinning`, and `TruncationSafety`).
 10. `TestFormalVerifyCommentAndKeywordBoundaries` checks that comments adjacent to any token are stripped and collected, and that keywords before operators, quotes, comments, punctuation, spaces, or EOF keep their keyword token type.
 11. `TestFormalVerifyLiteralNonLeakage` checks 27 literal classes (including MySQL charset introducers and leading-zero scientific notation) across 7 DBMS modes, 9 left contexts (including unspaced division `col/<number>`, operators before comments with apostrophes, and nested comments), and 6 right contexts so no secret payload survives obfuscation.
+12. `TestFormalVerifyWorkingSQLStructure` checks 405 CFG-generated SQL statements for balanced parentheses and brackets, valid comma syntax, and preservation of `CAST ... AS type` and `AS MATERIALIZED`.
 
 ## Triage failures
 

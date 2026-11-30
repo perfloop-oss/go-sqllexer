@@ -374,21 +374,23 @@ func TestFormalVerifyLexerSoundness(t *testing.T) {
 }
 
 type normControlState struct {
-	readFirst       bool
-	inLeadParen     bool
-	foundLeadParen  bool
-	standaloneParen bool
-	hasCmdInLead    bool
-	parenDepth      uint8
-	hasPendingAlias bool
-	aliasParenDepth uint8
-	inCast          bool
-	groupable       bool
-	hasColon        bool
-	beforeColonType TokenType
-	inTableList     bool
-	lastTokType     TokenType
-	lastTokClass    uint8
+	readFirst          bool
+	inLeadParen        bool
+	foundLeadParen     bool
+	standaloneParen    bool
+	hasCmdInLead       bool
+	parenDepth         uint8
+	hasPendingAlias    bool
+	aliasParenDepth    uint8
+	inCast             bool
+	groupable          bool
+	skippedComma       bool
+	skippedPlaceholder bool
+	hasColon           bool
+	beforeColonType    TokenType
+	inTableList        bool
+	lastTokType        TokenType
+	lastTokClass       uint8
 }
 
 func classifyTokenValue(v string) uint8 {
@@ -475,9 +477,11 @@ func runNormalizerAndExtractState(sql string, obf *Obfuscator, norm *Normalizer)
 				parenDepth:      capUint8(hs.parenthesesDepth, 3),
 				hasPendingAlias: hs.pendingAlias != "",
 				aliasParenDepth: capUint8(hs.aliasParenDepth, 3),
-				inCast:          hs.inCastParens(),
-				groupable:       gp.groupable,
-				hasColon:        cc.hasColon,
+				inCast:             hs.inCastParens(),
+				groupable:          gp.groupable,
+				skippedComma:       gp.skippedComma,
+				skippedPlaceholder: gp.skippedPlaceholder,
+				hasColon:           cc.hasColon,
 				beforeColonType: cc.tokenTypeBeforeColon,
 				inTableList:     inTableList,
 			}
@@ -538,6 +542,12 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 			maxDepthReached    int
 			metaSizeCount      int
 			metaSizeEx         string
+			strayCommaCount    int
+			strayCommaEx       string
+			danglingCommaCount int
+			danglingCommaEx    string
+			mergedArgCount     int
+			mergedArgEx        string
 		)
 
 		for head := 0; head < len(queue) && len(visited) < maxStates; head++ {
@@ -568,6 +578,27 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 					}
 				}
 
+				if !hasTopLevelComma(nextSeq) && strings.HasPrefix(gotNoMeta, ",") {
+					strayCommaCount++
+					if strayCommaEx == "" {
+						strayCommaEx = fmt.Sprintf("depth=%d input=%q -> output=%q", len(nextSeq), sql, gotNoMeta)
+					}
+				}
+
+				if !strings.Contains(sql, ", )") && !strings.Contains(sql, "AS )") && !strings.Contains(sql, ", AS") && strings.Contains(gotNoMeta, ", )") {
+					danglingCommaCount++
+					if danglingCommaEx == "" {
+						danglingCommaEx = fmt.Sprintf("depth=%d input=%q -> output=%q", len(nextSeq), sql, gotNoMeta)
+					}
+				}
+
+				if strings.Contains(sql, ", 1 + 1") && !strings.Contains(gotNoMeta, ",") && strings.Contains(gotNoMeta, "? + ?") {
+					mergedArgCount++
+					if mergedArgEx == "" {
+						mergedArgEx = fmt.Sprintf("depth=%d input=%q -> output=%q", len(nextSeq), sql, gotNoMeta)
+					}
+				}
+
 				key := bfsStateKey{
 					noMeta:  stNoMeta,
 					allMeta: stAllMeta,
@@ -585,6 +616,50 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 
 		if metaSizeCount > 0 {
 			t.Errorf("BFS metadata accounting violated %d times; shortest counterexample: %s", metaSizeCount, metaSizeEx)
+		}
+		if strayCommaCount > 0 {
+			t.Errorf("BFS buffer routing violated %d times; shortest counterexample: %s", strayCommaCount, strayCommaEx)
+		}
+		if danglingCommaCount > 0 {
+			t.Errorf("BFS placeholder grouping invented ', )' %d times; shortest counterexample: %s", danglingCommaCount, danglingCommaEx)
+		}
+		if mergedArgCount > 0 {
+			t.Errorf("BFS placeholder grouping merged separate args %d times; shortest counterexample: %s", mergedArgCount, mergedArgEx)
+		}
+	})
+
+	t.Run("DollarQuotedFuncPropagatesDBMS", func(t *testing.T) {
+		norm := NewNormalizer()
+		cases := []struct {
+			name string
+			dbms DBMSType
+			body string
+		}{
+			{
+				name: "postgres_escape_backslash_with_comment",
+				dbms: DBMSPostgres,
+				body: `SELECT * FROM t WHERE x LIKE '%a%' ESCAPE '\' /*cmt*/ AND y = 'v'`,
+			},
+			{
+				name: "mysql_spaced_qualified_ident",
+				dbms: DBMSMySQL,
+				body: "SELECT * FROM `db` . `tbl` WHERE id = 1",
+			},
+		}
+		for _, tc := range cases {
+			innerWant, _, err := norm.Normalize(tc.body, WithDBMS(tc.dbms))
+			if err != nil {
+				t.Fatalf("%s: inner normalize err: %v", tc.name, err)
+			}
+			wrapped := "SELECT $func$" + tc.body + "$func$"
+			got, _, err := norm.Normalize(wrapped, WithDBMS(tc.dbms))
+			if err != nil {
+				t.Fatalf("%s: wrapped normalize err: %v", tc.name, err)
+			}
+			want := "SELECT $func$" + innerWant + "$func$"
+			if got != want {
+				t.Errorf("%s [dbms=%s]: wrapped=%q -> got=%q, want=%q", tc.name, dbmsLabel(tc.dbms), wrapped, got, want)
+			}
 		}
 	})
 
@@ -614,6 +689,25 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 			t.Errorf("CAST at depth 63 lost 'AS integer': %q", got63)
 		}
 	})
+}
+
+func hasTopLevelComma(seq []string) bool {
+	depth := 0
+	for _, tok := range seq {
+		switch tok {
+		case "(":
+			depth++
+		case ")":
+			if depth > 0 {
+				depth--
+			}
+		case ",":
+			if depth == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkMetadataAccounting(meta *StatementMetadata) error {
@@ -1638,5 +1732,126 @@ func TestFormalVerifyLiteralNonLeakage(t *testing.T) {
 					len(failures), strings.Join(failures[:min(5, len(failures))], "\n  "))
 			}
 		})
+	}
+}
+
+func TestFormalVerifyWorkingSQLStructure(t *testing.T) {
+	obf := NewObfuscator(
+		WithReplaceBoolean(true),
+		WithReplaceNull(true),
+		WithReplacePositionalParameter(true),
+		WithDollarQuotedFunc(true),
+	)
+	norm := NewNormalizer(
+		WithCollectTables(true),
+		WithCollectCommands(true),
+		WithCollectComments(true),
+		WithCollectProcedures(true),
+		WithKeepSQLAlias(false),
+	)
+
+	selectExprs := []string{
+		"*",
+		"a, b AS alias_b",
+		"CAST(x AS integer) AS c_int",
+		"CAST(x AS TIMESTAMP WITH TIME ZONE)",
+		"COALESCE(1, a, 2, 3)",
+		"f(1, 2 + 3)",
+		"(1 AS a, 2 AS b)",
+		"CASE WHEN x = 1 THEN 'yes' ELSE 'no' END AS flag",
+		"EXTRACT(epoch FROM created_at)",
+	}
+	whereClauses := []string{
+		"",
+		" WHERE id IN (1, 2, 3)",
+		" WHERE id IN (1, a)",
+		" WHERE a=-42 AND b!=1",
+		" WHERE x = 'hello' AND y IS NOT NULL",
+	}
+	fromClauses := []string{
+		" FROM t1",
+		" FROM t1, t2",
+		" FROM t1 AS a JOIN t2 AS b ON a.id = b.id",
+	}
+
+	var balanceFails, commaFails, castFails []string
+
+	checkBalanced := func(sql string) error {
+		pDepth, bDepth := 0, 0
+		lexer := New(sql)
+		for {
+			tok := lexer.Scan()
+			if tok.Type == EOF {
+				break
+			}
+			if tok.Type == PUNCTUATION {
+				switch tok.Value {
+				case "(":
+					pDepth++
+				case ")":
+					pDepth--
+					if pDepth < 0 {
+						return fmt.Errorf("negative ')' depth in %q", sql)
+					}
+				case "[":
+					bDepth++
+				case "]":
+					bDepth--
+					if bDepth < 0 {
+						return fmt.Errorf("negative ']' depth in %q", sql)
+					}
+				}
+			}
+		}
+		if pDepth != 0 || bDepth != 0 {
+			return fmt.Errorf("unbalanced parens=%d brackets=%d in %q", pDepth, bDepth, sql)
+		}
+		return nil
+	}
+
+	for _, sel := range selectExprs {
+		for _, frm := range fromClauses {
+			for _, whr := range whereClauses {
+				variants := []string{
+					"SELECT " + sel + frm + whr,
+					"(SELECT " + sel + frm + whr + ") UNION (SELECT 1)",
+					"WITH c AS MATERIALIZED (SELECT " + sel + frm + whr + ") SELECT * FROM c",
+				}
+				for _, q := range variants {
+					got, meta, err := ObfuscateAndNormalize(q, obf, norm)
+					if err != nil {
+						t.Fatalf("unexpected err on %q: %v", q, err)
+					}
+					if err := checkMetadataAccounting(meta); err != nil {
+						t.Errorf("metadata accounting on %q: %v", q, err)
+					}
+					if err := checkBalanced(got); err != nil {
+						balanceFails = append(balanceFails, fmt.Sprintf("in=%q -> %v", q, err))
+					}
+					if strings.HasPrefix(got, ",") || strings.Contains(got, ", )") || strings.Contains(got, ", ]") || strings.Contains(got, "( ,") {
+						commaFails = append(commaFails, fmt.Sprintf("in=%q -> out=%q", q, got))
+					}
+					if strings.Contains(q, "CAST(x AS integer)") && !strings.Contains(got, "AS integer") {
+						castFails = append(castFails, fmt.Sprintf("in=%q -> out=%q", q, got))
+					}
+					if strings.Contains(q, "AS MATERIALIZED") && !strings.Contains(got, "AS MATERIALIZED (") {
+						castFails = append(castFails, fmt.Sprintf("in=%q -> out=%q", q, got))
+					}
+				}
+			}
+		}
+	}
+
+	if len(balanceFails) > 0 {
+		t.Errorf("Working-SQL bracket/paren balance failed on %d queries (showing up to 5):\n  %s",
+			len(balanceFails), strings.Join(balanceFails[:min(5, len(balanceFails))], "\n  "))
+	}
+	if len(commaFails) > 0 {
+		t.Errorf("Working-SQL comma syntax corrupted on %d queries (showing up to 5):\n  %s",
+			len(commaFails), strings.Join(commaFails[:min(5, len(commaFails))], "\n  "))
+	}
+	if len(castFails) > 0 {
+		t.Errorf("Working-SQL CAST/MATERIALIZED preservation failed on %d queries (showing up to 5):\n  %s",
+			len(castFails), strings.Join(castFails[:min(5, len(castFails))], "\n  "))
 	}
 }
