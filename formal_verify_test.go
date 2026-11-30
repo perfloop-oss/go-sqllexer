@@ -103,9 +103,9 @@ func enumerateStrings(alphabet []string, minLen, maxLen int, fn func(string)) {
 }
 
 func TestFormalVerifyExhaustiveBytesAndUnicode(t *testing.T) {
-	t.Run("All255NonNULSingleBytes", func(t *testing.T) {
+	t.Run("All256SingleBytes", func(t *testing.T) {
 		var buf [1]byte
-		for b := 1; b < 256; b++ {
+		for b := 0; b < 256; b++ {
 			buf[0] = byte(b)
 			s := string(buf[:])
 			for _, dbms := range allDBMS {
@@ -123,13 +123,13 @@ func TestFormalVerifyExhaustiveBytesAndUnicode(t *testing.T) {
 		}
 	})
 
-	t.Run("All65025BytePairs_NonNUL", func(t *testing.T) {
+	t.Run("All65536BytePairs", func(t *testing.T) {
 		var failCount int
 		var firstFail string
 		var buf [2]byte
-		for b0 := 1; b0 < 256; b0++ {
+		for b0 := 0; b0 < 256; b0++ {
 			buf[0] = byte(b0)
-			for b1 := 1; b1 < 256; b1++ {
+			for b1 := 0; b1 < 256; b1++ {
 				buf[1] = byte(b1)
 				s := string(buf[:])
 				for _, dbms := range allDBMS {
@@ -158,7 +158,7 @@ func TestFormalVerifyExhaustiveBytesAndUnicode(t *testing.T) {
 			}
 		}
 		if failCount > 0 {
-			t.Errorf("Non-NUL 2-byte pair sweep failed on %d cases; minimal counterexample: %s", failCount, firstFail)
+			t.Errorf("2-byte pair sweep failed on %d cases; minimal counterexample: %s", failCount, firstFail)
 		}
 	})
 
@@ -371,6 +371,86 @@ func TestFormalVerifyLexerSoundness(t *testing.T) {
 			t.Errorf("Lexer lossless partitioning failed on %d cases; minimal counterexample: %s", failCount, firstFail)
 		}
 	})
+
+	t.Run("TerminationAndBounds_Len1to3_FullAlphabetWithNUL", func(t *testing.T) {
+		alphabet := []string{
+			"'", `"`, "`", `\`, "$", "-", "/", "*", "#", "=",
+			"@", ":", ".", "0", "a", "q", " ", "(", "\x00", "\xff",
+		}
+		var firstFail string
+		var failCount int
+		enumerateStrings(alphabet, 1, 3, func(s string) {
+			for _, dbms := range allDBMS {
+				tokens, cursor, problem := scanAll(s, dbms)
+				if problem != nil {
+					failCount++
+					if firstFail == "" {
+						firstFail = fmt.Sprintf("dbms=%s input=%q: %v", dbmsLabel(dbms), s, problem)
+					}
+					continue
+				}
+				if cursor != len(s) {
+					failCount++
+					if firstFail == "" {
+						firstFail = fmt.Sprintf("dbms=%s input=%q: EOF at cursor=%d != len=%d", dbmsLabel(dbms), s, cursor, len(s))
+					}
+					continue
+				}
+				if err := checkLosslessPartition(s, dbms, tokens); err != nil {
+					failCount++
+					if firstFail == "" {
+						firstFail = fmt.Sprintf("dbms=%s input=%q: %v", dbmsLabel(dbms), s, err)
+					}
+				}
+			}
+		})
+		if failCount > 0 {
+			t.Errorf("Lexer NUL-inclusive termination/partitioning failed on %d cases; minimal counterexample: %s", failCount, firstFail)
+		}
+	})
+
+	t.Run("OracleInvalidUTF8Delimiter_CursorAdvance", func(t *testing.T) {
+		input := "SELECT q'\xff\xff', 'SECRET99'"
+		tokens, _, problem := scanAll(input, DBMSOracle)
+		if problem != nil {
+			t.Fatalf("scan problem: %v", problem)
+		}
+		if len(tokens) < 6 || tokens[2].Type != STRING || tokens[2].Value != "q'\xff\xff'" {
+			t.Errorf("dbms=oracle input=%q: scanOracleQuotedString over-advanced; got %d tokens: %+v", input, len(tokens), tokens)
+		}
+	})
+
+	t.Run("UnicodeFunctionRecognition", func(t *testing.T) {
+		for _, dbms := range allDBMS {
+			tok := New("世界(1)", WithDBMS(dbms)).Scan()
+			if tok.Type != FUNCTION || tok.Value != "世界" {
+				t.Errorf("dbms=%s input=%q: got {%v %q}, want {FUNCTION \"世界\"}", dbmsLabel(dbms), "世界(1)", tok.Type, tok.Value)
+			}
+		}
+	})
+
+	t.Run("HasQuotesFlagHygiene", func(t *testing.T) {
+		samples := []struct {
+			dbms  DBMSType
+			input string
+		}{
+			{DBMSPostgres, `SELECT "a" FROM users`},
+			{DBMSMySQL, "SELECT `a` FROM users"},
+			{DBMSSQLServer, `SELECT [a] FROM users`},
+		}
+		for _, tc := range samples {
+			tokens, _, problem := scanAll(tc.input, tc.dbms)
+			if problem != nil {
+				t.Fatalf("unexpected scan problem on %q: %v", tc.input, problem)
+			}
+			for i, tok := range tokens {
+				if tok.Type != QUOTED_IDENT && tok.hasQuotes {
+					t.Errorf("dbms=%s input=%q: token[%d] {%v %q} leaked hasQuotes=true", dbmsLabel(tc.dbms), tc.input, i, tok.Type, tok.Value)
+					break
+				}
+			}
+		}
+	})
 }
 
 type normControlState struct {
@@ -540,6 +620,8 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 		var (
 			transitionsChecked int
 			maxDepthReached    int
+			metaImpurityCount  int
+			metaImpurityEx     string
 			metaSizeCount      int
 			metaSizeEx         string
 			strayCommaCount    int
@@ -566,9 +648,16 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 
 				sql := strings.Join(nextSeq, " ")
 				gotNoMeta, _, stNoMeta, err1 := runNormalizerAndExtractState(sql, obf, normNoMeta)
-				_, meta, stAllMeta, err2 := runNormalizerAndExtractState(sql, obf, normAllMeta)
+				gotAllMeta, meta, stAllMeta, err2 := runNormalizerAndExtractState(sql, obf, normAllMeta)
 				if err1 != nil || err2 != nil {
 					t.Fatalf("unexpected error on %q: %v %v", sql, err1, err2)
+				}
+
+				if gotNoMeta != gotAllMeta {
+					metaImpurityCount++
+					if metaImpurityEx == "" {
+						metaImpurityEx = fmt.Sprintf("depth=%d input=%q: withoutMeta=%q vs withMeta=%q", len(nextSeq), sql, gotNoMeta, gotAllMeta)
+					}
 				}
 
 				if err := checkMetadataAccounting(meta); err != nil {
@@ -614,6 +703,9 @@ func TestFormalVerifyNormalizerBFSModelCheck(t *testing.T) {
 		t.Logf("BFS explored %d unique normalizer control states across %d transitions (max depth %d)",
 			len(visited), transitionsChecked, maxDepthReached)
 
+		if metaImpurityCount > 0 {
+			t.Errorf("BFS metadata-collection purity violated %d times; shortest counterexample: %s", metaImpurityCount, metaImpurityEx)
+		}
 		if metaSizeCount > 0 {
 			t.Errorf("BFS metadata accounting violated %d times; shortest counterexample: %s", metaSizeCount, metaSizeEx)
 		}
@@ -1150,6 +1242,35 @@ func TestFormalVerifyConcurrencyAndConsumerContracts(t *testing.T) {
 		if len(fails) > 0 {
 			t.Errorf("OTel -> Datadog multi-hop signature drift (%d cases, showing up to 5):\n  %s",
 				len(fails), strings.Join(fails[:min(5, len(fails))], "\n  "))
+		}
+	})
+
+	t.Run("DatadogUSM_SizeImpliesNonEmptyTables", func(t *testing.T) {
+		usmNorm := NewNormalizer(WithCollectTables(true))
+		samples := []string{
+			`SELECT * FROM users WHERE id = 1`,
+			`SELECT 1`,
+			`WITH c AS (SELECT 1) SELECT * FROM c`,
+			`INSERT INTO orders VALUES (1, 'a')`,
+			`UPDATE accounts SET bal = 0 WHERE id = 1`,
+			`DELETE FROM sessions WHERE expired = TRUE`,
+			`SELECT * FROM "public"."users" JOIN orders ON users.id = orders.uid`,
+			`/* comment */ SELECT * FROM ""`,
+		}
+		for _, q := range samples {
+			for k := 1; k <= len(q); k++ {
+				prefix := q[:k]
+				_, meta, err := usmNorm.Normalize(prefix, WithDBMS(DBMSPostgres))
+				if err != nil {
+					continue
+				}
+				if meta.Size > 0 && len(meta.Tables) == 0 {
+					t.Errorf("USM contract violated on %q: Size=%d > 0 but Tables is empty", prefix, meta.Size)
+				}
+				if meta.Size == 0 && len(meta.Tables) > 0 {
+					t.Errorf("USM contract violated on %q: Size=0 but Tables=%q", prefix, meta.Tables)
+				}
+			}
 		}
 	})
 }
