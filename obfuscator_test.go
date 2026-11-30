@@ -775,3 +775,10 @@ func TestObfuscateCommentAndKeywordBoundaries(t *testing.T) {
 		assert.Equal(t, "SELECT ?=x, ?=y, ?=z", obf.Obfuscate("SELECT TRUE=x, FALSE=y, NULL=z"))
 	})
 }
+
+func TestObfuscateLiteralEdgeCases(t *testing.T) {
+	obf := NewObfuscator()
+	assert.Equal(t, `SELECT _utf8?, N?`, obf.Obfuscate(`SELECT _utf8"hunter2", N"hunter2"`, WithDBMS(DBMSMySQL)))
+	assert.Equal(t, `SELECT col/? FROM t`, obf.Obfuscate(`SELECT col/100 FROM t`))
+	assert.Equal(t, `SELECT ?, ?`, obf.Obfuscate(`SELECT 01e987654, 00.5`))
+}

@@ -1503,50 +1503,56 @@ func TestFormalVerifyLiteralNonLeakage(t *testing.T) {
 	const numSecret = "987654"
 
 	type literalCase struct {
-		name        string
-		sql         string
-		secret      string
-		dialects    []DBMSType
-		replaceBool bool
-		replaceNull bool
+		name           string
+		sql            string
+		secret         string
+		dialects       []DBMSType
+		replaceBool    bool
+		replaceNull    bool
+		skipAfterSlash bool
 	}
 
 	literals := []literalCase{
-		{name: "single_quoted", sql: `'SECRET99'`, secret: strSecret},
-		{name: "single_quoted_doubled", sql: `'a''SECRET99'`, secret: strSecret},
-		{name: "single_quoted_truncated", sql: `'SECRET99`, secret: strSecret},
-		{name: "single_quoted_trailing_backslash_then_secret", sql: `'\' AND b = 'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres, DBMSSQLServer, DBMSOracle, DBMSDB2}},
-		{name: "mysql_double_quoted", sql: `"SECRET99"`, secret: strSecret, dialects: []DBMSType{DBMSMySQL}},
-		{name: "pg_escape_string", sql: `E'a\'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
-		{name: "pg_dollar_empty_tag", sql: `$$SECRET99$$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
-		{name: "pg_dollar_named_tag", sql: `$tag$SECRET99$tag$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
-		{name: "pg_dollar_unicode_tag", sql: `$é$SECRET99$é$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
-		{name: "pg_dollar_truncated", sql: `$tag$SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}},
-		{name: "oracle_alt_quote_bracket", sql: `q'[it's SECRET99]'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
-		{name: "oracle_alt_quote_brace", sql: `nq'{a'b SECRET99}'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
-		{name: "oracle_alt_quote_truncated", sql: `q'[it's SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSOracle}},
+		{name: "single_quoted", sql: `'SECRET99'`, secret: strSecret, skipAfterSlash: true},
+		{name: "single_quoted_doubled", sql: `'a''SECRET99'`, secret: strSecret, skipAfterSlash: true},
+		{name: "single_quoted_truncated", sql: `'SECRET99`, secret: strSecret, skipAfterSlash: true},
+		{name: "single_quoted_trailing_backslash_then_secret", sql: `'\' AND b = 'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres, DBMSSQLServer, DBMSOracle, DBMSDB2}, skipAfterSlash: true},
+		{name: "mysql_double_quoted", sql: `"SECRET99"`, secret: strSecret, dialects: []DBMSType{DBMSMySQL}, skipAfterSlash: true},
+		{name: "mysql_charset_introducer_double_quoted", sql: `_utf8"SECRET99"`, secret: strSecret, dialects: []DBMSType{DBMSMySQL}, skipAfterSlash: true},
+		{name: "mysql_national_double_quoted", sql: `N"SECRET99"`, secret: strSecret, dialects: []DBMSType{DBMSMySQL}, skipAfterSlash: true},
+		{name: "pg_escape_string", sql: `E'a\'SECRET99'`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}, skipAfterSlash: true},
+		{name: "pg_dollar_empty_tag", sql: `$$SECRET99$$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}, skipAfterSlash: true},
+		{name: "pg_dollar_named_tag", sql: `$tag$SECRET99$tag$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}, skipAfterSlash: true},
+		{name: "pg_dollar_unicode_tag", sql: `$é$SECRET99$é$`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}, skipAfterSlash: true},
+		{name: "pg_dollar_truncated", sql: `$tag$SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSPostgres}, skipAfterSlash: true},
+		{name: "oracle_alt_quote_bracket", sql: `q'[it's SECRET99]'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}, skipAfterSlash: true},
+		{name: "oracle_alt_quote_brace", sql: `nq'{a'b SECRET99}'`, secret: strSecret, dialects: []DBMSType{DBMSOracle}, skipAfterSlash: true},
+		{name: "oracle_alt_quote_truncated", sql: `q'[it's SECRET99`, secret: strSecret, dialects: []DBMSType{DBMSOracle}, skipAfterSlash: true},
 		{name: "decimal", sql: `987654`, secret: numSecret},
 		{name: "negative_decimal", sql: `-987654`, secret: numSecret},
 		{name: "leading_dot_decimal", sql: `.987654`, secret: numSecret},
+		{name: "leading_zero_scientific", sql: `01e987654`, secret: numSecret},
 		{name: "hex", sql: `0x987654`, secret: numSecret},
 		{name: "signed_hex", sql: `-0x987654`, secret: numSecret},
 		{name: "binary", sql: `0b10110101`, secret: "10110101"},
 		{name: "octal", sql: `0o765432`, secret: "765432"},
 		{name: "underscored_decimal", sql: `987_654`, secret: "654", dialects: []DBMSType{DBMSPostgres}},
-		{name: "boolean_true", sql: `TRUE`, secret: "TRUE", replaceBool: true},
-		{name: "boolean_false", sql: `FALSE`, secret: "FALSE", replaceBool: true},
-		{name: "null_literal", sql: `NULL`, secret: "NULL", replaceNull: true},
+		{name: "boolean_true", sql: `TRUE`, secret: "TRUE", replaceBool: true, skipAfterSlash: true},
+		{name: "boolean_false", sql: `FALSE`, secret: "FALSE", replaceBool: true, skipAfterSlash: true},
+		{name: "null_literal", sql: `NULL`, secret: "NULL", replaceNull: true, skipAfterSlash: true},
 	}
 
 	type leftCtx struct {
 		name     string
 		prefix   string
+		isSlash  bool
 		dialects []DBMSType
 	}
 	leftContexts := []leftCtx{
 		{name: "after_space", prefix: "SELECT "},
 		{name: "after_eq_nospace", prefix: "SELECT * FROM t WHERE col="},
 		{name: "after_gt_nospace", prefix: "SELECT * FROM t WHERE col>"},
+		{name: "after_div_nospace", prefix: "SELECT col/", isSlash: true},
 		{name: "after_eq_multiline_comment", prefix: "SELECT * FROM t WHERE col=/*c*/"},
 		{name: "after_eq_multiline_comment_apostrophe", prefix: "SELECT * FROM t WHERE col=/*don't*/"},
 		{name: "after_eq_line_comment_apostrophe", prefix: "SELECT * FROM t WHERE col=--don't\n"},
@@ -1593,6 +1599,9 @@ func TestFormalVerifyLiteralNonLeakage(t *testing.T) {
 				}
 				for _, lc := range leftContexts {
 					if !dialectAllowed(lc.dialects, dbms) {
+						continue
+					}
+					if lc.isSlash && lit.skipAfterSlash {
 						continue
 					}
 					for _, rc := range rightContexts {
